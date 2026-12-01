@@ -19,7 +19,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write("Moliya Bot (Precision Signal) is running!".encode("utf-8"))
+        self.wfile.write("Moliya Bot (No-Gold Precision) is running!".encode("utf-8"))
 
     def log_message(self, format, *args):
         return
@@ -57,8 +57,7 @@ CANDIDATE_MODELS = [
 UZ_TZ = timezone(timedelta(hours=5))
 MAX_DAILY_GEMINI_CALLS = 18
 
-# Аниқ нозик вақт оралиқлари (Ўзбекистон вақти билан, дақиқаларда)
-# 12:00-13:30 -> 720..810 | 17:30-19:30 -> 1050..1170
+# Аниқ вақт оралиқлари (Ўзбекистон вақти билан, дақиқаларда)
 WINDOWS_UZ = [
     (720, 810, "Лондон ойнаси (12:00–13:30 UZ)"),
     (1050, 1170, "Нью-Йорк / АҚШ макро ойнаси (17:30–19:30 UZ)"),
@@ -79,13 +78,13 @@ MARKET_IMPACT_KEYWORDS = (
     "services", "retail sales", "pce", "boe", "bank of england", "bailey",
     "boc", "bank of canada", "macklem", "boj", "ueda", "ecb", "lagarde",
     "pboc", "central bank", "tariff", "tariffs", "sanctions",
-    "treasury", "yield", "yields", "xau", "gold",
-    "gbp/usd", "gbpusd", "usd/jpy", "usdjpy", "usd/cad", "usdcad",
-    "nasdaq", "us100", "dxy", "crude oil", "wti", "opec"
+    "treasury", "yield", "yields", "gbp/usd", "gbpusd", "usd/jpy", "usdjpy",
+    "usd/cad", "usdcad", "nasdaq", "us100", "dxy", "crude oil", "wti", "opec"
 )
 
 NOISE_KEYWORDS = (
     "24k", "22k", "18k", "retail rates", "city retail", "jewellery", "jewelry",
+    "gold price", "xau/usd", "xauusd", "bullion",
     "visakhapatnam", "andhra pradesh", "mumbai", "delhi", "chennai",
     "kolkata", "hyderabad", "bengaluru", "pune", "ahmedabad", "hallmark", "wedding",
     "bitcoin", "ethereum", "solana", "ripple", "xrp", "dogecoin", "crypto",
@@ -101,12 +100,12 @@ MACRO_OVERRIDE_KEYWORDS = (
     "gdp", "pmi", "tariff", "tariffs", "boe", "boc", "boj", "ecb", "opec"
 )
 
+# Олтин (XAU/USD) олиб ташланган — фақат 5 та инструмент
 MARKET_SYMBOLS = {
-    "XAU/USD (Oltin)": (["GC=F"], 2),
-    "GBP/USD": (["GBPUSD=X"], 5),
-    "USD/JPY": (["JPY=X"], 3),
-    "USD/CAD": (["CAD=X"], 5),
     "Nasdaq (US100)": (["NQ=F", "^NDX"], 2),
+    "USD/JPY": (["JPY=X"], 3),
+    "GBP/USD": (["GBPUSD=X"], 5),
+    "USD/CAD": (["CAD=X"], 5),
     "WTI Oil": (["CL=F", "USO"], 2),
 }
 
@@ -298,7 +297,7 @@ def fetch_newsapi_articles():
     url = "https://newsapi.org/v2/everything"
     params = {
         "q": (
-            '("gold price" OR XAU OR "GBP/USD" OR "USD/JPY" OR "USD/CAD" OR Nasdaq OR DXY OR "crude oil" OR WTI) '
+            '("GBP/USD" OR "USD/JPY" OR "USD/CAD" OR Nasdaq OR DXY OR "crude oil" OR WTI) '
             'AND (Fed OR FOMC OR CPI OR PCE OR inflation OR NFP OR PMI OR "interest rate" OR BoE OR BoC OR BoJ OR yields OR tariff)'
         ),
         "language": "en",
@@ -326,7 +325,7 @@ def fetch_combined_news():
     return fetch_all_rss_feeds() + fetch_newsapi_articles()
 
 
-# --- 5. Битта нозик сигнал яратиш ---
+# --- 5. Олтинсиз 5 инструментдан битта тренд+фундамент сигнал ---
 def analyze_single_best_signal(title: str, description: str, market_data_text: str, window_label: str) -> str:
     if not client:
         return ""
@@ -334,24 +333,26 @@ def analyze_single_best_signal(title: str, description: str, market_data_text: s
     prompt = (
         "Sen tajribali fundamental va texnik treyder-tahlilchisisisan.\n"
         f"Hozirgi vaqt oynasi: {window_label}.\n"
-        "Quyidagi makroiqtisodiy yangilik va 6 ta aktivning joriy narx + EMA-20 + RSI-14 + Support/Resistance ma'lumotlariga qarab "
-        "FAQAT BITTA eng kuchli va eng aniq signalga ega aktivni tanla.\n"
+        "Quyidagi makroiqtisodiy yangilik va 5 ta aktiv (Nasdaq (US100), USD/JPY, GBP/USD, USD/CAD, WTI Oil — OLTINSIZ) "
+        "ning joriy narx + EMA-20 + RSI-14 + Support/Resistance ma'lumotlariga qarab "
+        "trend va fundamental moslik bo'yicha FAQAT BITTA eng kuchli aktivni tanla.\n"
         "Qoidalar:\n"
-        "1. 6 ta aktivni uzun ro'yxat qilib yozma — faqat eng ishonchli BITTA aktivni ber.\n"
-        "2. Agar hech bir aktivda aniq ustunlik yoki trend tasdig'i bo'lmasa, faqat 'SIGNAL YOQ: Kuzatuv rejimi' deb yoz.\n"
-        "3. Signal berilganda MT5 da Stop Hunt (ilk 15-30 daqiqa soxta impuls) tugab, narx so'nggi soyadan qaytganidan keyin kirishni eslat.\n"
-        "4. Markdown belgilarini (###, **, ---) umuman ishlatma.\n\n"
+        "1. Oltin (XAU/USD) ishlatilmaydi. Faqat 5 ta aktiv ichidan eng aniq bittasini tanla.\n"
+        "2. Trend tasdig'i (EMA-20 va RSI-14) yangilik yo'nalishiga mos bo'lsin.\n"
+        "3. Agar aniq ustunlik bo'lmasa, faqat 'SIGNAL YOQ: Kuzatuv rejimi' deb yoz.\n"
+        "4. MT5 da dastlabki 15-30 daqiqa Stop Hunt tugab, narx soyadan (wick) qaytganidan keyin kirishni eslat.\n"
+        "5. Markdown belgilarini (###, **, ---) ishlatma.\n\n"
         f"JORIY BOZOR MA'LUMOTLARI:\n{market_data_text}\n\n"
         f"YANGILIK: {title}\n"
         f"TAVSIF: {description or 'Tavsif yoq'}\n\n"
         "Javobni faqat quyidagi ko'rinishda yoz:\n"
         "Oyna: [vaqt oynasi]\n"
-        "Aktiv: [bitta aktiv nomi] (Joriy narx: [narx])\n"
+        "Aktiv: [5 ta aktivdan bittasi] (Joriy narx: [narx])\n"
         "Yo'nalish: [Buy yoki Sell]\n"
-        "Entry: [kirish narxi yoki oralig'i]\n"
+        "Entry: [kirish narxi yoki EMA-20/daraja atrofida]\n"
         "SL: [himoya Stop Loss narxi]\n"
         "TP: [maqsad Take Profit narxi]\n"
-        "Nozik qoida: [15-30 daqiqa Stop Hunt / wick qaytishini kutib kirish bo'yicha 1 qisqa izoh]\n\n"
+        "Trend va qoida: [EMA-20/RSI trend izohi + 15-30 daqiqa Stop Hunt/wick qaytish eslatmasi]\n\n"
         "Bu tahlil moliyaviy maslahat emas, faqat o'quv/tahliliy mo'ljal."
     )
 
@@ -394,8 +395,8 @@ def notify_startup():
     now_str = get_uz_now().strftime("%H:%M")
     send_telegram_message(
         f"✅ Бот 24/7 режимида ишга тушди ({now_str} UZ)\n"
-        f"Аниқ вақт ойнаси: 12:00–13:30 ва 17:30–19:30 UZ\n"
-        f"Режим: Ҳар ойнада фақат 1 та нозик сигнал"
+        f"Инструментлар: Nasdaq, USD/JPY, GBP/USD, USD/CAD, WTI Oil (олтинсиз)\n"
+        f"Ойналар: 12:00–13:30 ва 17:30–19:30 UZ (ҳар ойнада 1 та сигнал)"
     )
 
 
@@ -418,7 +419,7 @@ def main_loop():
             sent_in_current_window["sent"] = False
 
         if sent_in_current_window["sent"]:
-            log(f"[{now_uz.strftime('%H:%M')} UZ] {window_label} учун нозик сигнал аллақачон берилган.")
+            log(f"[{now_uz.strftime('%H:%M')} UZ] {window_label} учун сигнал аллақачон берилган.")
             time.sleep(600)
             continue
 
@@ -453,7 +454,7 @@ def main_loop():
                     )
                     if send_telegram_message(msg):
                         sent_in_current_window["sent"] = True
-                        log(f"Нозик сигнал юборилди ({window_label}).")
+                        log(f"Сигнал юборилди ({window_label}).")
                         break
                 else:
                     log("Мос келган янгиликда ҳозирча аниқ сигнал чиқмади.")
