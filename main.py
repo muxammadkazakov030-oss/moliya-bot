@@ -19,7 +19,7 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write("Moliya Bot (No-Gold Precision) is running!".encode("utf-8"))
+        self.wfile.write("Moliya Bot (Hedge-Fund Filter) is running!".encode("utf-8"))
 
     def log_message(self, format, *args):
         return
@@ -100,7 +100,7 @@ MACRO_OVERRIDE_KEYWORDS = (
     "gdp", "pmi", "tariff", "tariffs", "boe", "boc", "boj", "ecb", "opec"
 )
 
-# Олтин (XAU/USD) олиб ташланган — фақат 5 та инструмент
+# 5 та инструмент (олтинсиз)
 MARKET_SYMBOLS = {
     "Nasdaq (US100)": (["NQ=F", "^NDX"], 2),
     "USD/JPY": (["JPY=X"], 3),
@@ -171,7 +171,7 @@ def is_market_relevant_article(title: str, description: str) -> bool:
     return any(kw in combined for kw in MARKET_IMPACT_KEYWORDS)
 
 
-# --- 3. Техник индикаторлар ---
+# --- 3. Хедж-фонд & Техник индикаторлар ---
 def compute_ema(prices: list, period: int = 20) -> float:
     if len(prices) < period:
         return sum(prices) / len(prices)
@@ -206,7 +206,8 @@ def compute_rsi(prices: list, period: int = 14) -> float:
 
 def fetch_technical_snapshot(symbol: str, decimals: int) -> dict:
     headers = {"User-Agent": "Mozilla/5.0"}
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1h&range=5d"
+    # Реал вақтга яқинроқ маълумот учун 15 дақиқалик шамлар (5 кунлик)
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=15m&range=5d"
     resp = requests.get(url, headers=headers, timeout=12)
     resp.raise_for_status()
     data = resp.json()
@@ -226,10 +227,36 @@ def fetch_technical_snapshot(symbol: str, decimals: int) -> dict:
         raise ValueError(f"Нарх топилмади: {symbol}")
 
     current_price = round(float(current_price), decimals)
-    ema20 = round(compute_ema(closes[-40:], 20), decimals) if closes else current_price
-    rsi14 = round(compute_rsi(closes[-30:], 14), 1) if closes else 50.0
-    recent_high = round(max(highs[-24:]), decimals) if highs else current_price
-    recent_low = round(min(lows[-24:]), decimals) if lows else current_price
+    ema20 = round(compute_ema(closes[-50:], 20), decimals) if closes else current_price
+    rsi14 = round(compute_rsi(closes[-40:], 14), 1) if closes else 50.0
+
+    # 24 соатлик (96 та M15 шам) ликвидлик зоналари
+    recent_high_24h = round(max(highs[-96:]), decimals) if highs else current_price
+    recent_low_24h = round(min(lows[-96:]), decimals) if lows else current_price
+
+    # 24 соатлик нисбий куч (Relative Strength %)
+    ref_price_24h = closes[-96] if len(closes) >= 96 else (closes[0] if closes else current_price)
+    pct_change_24h = round(((current_price - ref_price_24h) / ref_price_24h) * 100, 2) if ref_price_24h else 0.0
+
+    # Ликвидлик зонасига яқинлик ҳолати
+    range_24h = max(recent_high_24h - recent_low_24h, 1e-9)
+    pos_in_range = round(((current_price - recent_low_24h) / range_24h) * 100, 1)
+
+    if pos_in_range >= 85:
+        liq_status = "24h High (Юқори ликвидлик зонасига яқин)"
+    elif pos_in_range <= 15:
+        liq_status = "24h Low (Пастки ликвидлик зонасига яқин)"
+    else:
+        liq_status = f"Диапазон ичида ({pos_in_range}%)"
+
+    # Relative Strength баҳоси
+    abs_pct = abs(pct_change_24h)
+    if 0.30 <= abs_pct <= 1.35:
+        rs_status = "OPTIMAL_TREND (0.30%..1.35%)"
+    elif abs_pct < 0.30:
+        rs_status = "WEAK_FLAT (<0.30%)"
+    else:
+        rs_status = "OVEREXTENDED (>1.35%)"
 
     trend = "Bullish" if current_price > ema20 else "Bearish"
 
@@ -239,8 +266,11 @@ def fetch_technical_snapshot(symbol: str, decimals: int) -> dict:
         "ema20": ema20,
         "rsi14": rsi14,
         "trend": trend,
-        "resistance_24h": recent_high,
-        "support_24h": recent_low,
+        "pct_24h": pct_change_24h,
+        "rs_status": rs_status,
+        "high_24h": recent_high_24h,
+        "low_24h": recent_low_24h,
+        "liq_status": liq_status,
     }
 
 
@@ -258,9 +288,9 @@ def fetch_all_market_data() -> str:
         if snap:
             blocks.append(
                 f"- {label} [{snap['symbol']}]: Joriy narx={snap['price']} | "
-                f"EMA-20={snap['ema20']} ({snap['trend']}) | "
-                f"RSI(14)={snap['rsi14']} | "
-                f"Support={snap['support_24h']} | Resistance={snap['resistance_24h']}"
+                f"24h o'zgarish={snap['pct_24h']:+.2f}% [{snap['rs_status']}] | "
+                f"M15 EMA-20={snap['ema20']} ({snap['trend']}) | RSI(14)={snap['rsi14']} | "
+                f"24h Low={snap['low_24h']} / 24h High={snap['high_24h']} [{snap['liq_status']}]"
             )
         else:
             blocks.append(f"- {label}: Noma'lum")
@@ -325,34 +355,36 @@ def fetch_combined_news():
     return fetch_all_rss_feeds() + fetch_newsapi_articles()
 
 
-# --- 5. Олтинсиз 5 инструментдан битта тренд+фундамент сигнал ---
+# --- 5. Хедж-фонд + Ликвидлик + Реал нарх фильтри билан сигнал ---
 def analyze_single_best_signal(title: str, description: str, market_data_text: str, window_label: str) -> str:
     if not client:
         return ""
 
     prompt = (
-        "Sen tajribali fundamental va texnik treyder-tahlilchisisisan.\n"
+        "Sen institutsional Hedge Fund uslubida ishlaydigan fundamental va texnik treyder-tahlilchisisisan.\n"
         f"Hozirgi vaqt oynasi: {window_label}.\n"
         "Quyidagi makroiqtisodiy yangilik va 5 ta aktiv (Nasdaq (US100), USD/JPY, GBP/USD, USD/CAD, WTI Oil — OLTINSIZ) "
-        "ning joriy narx + EMA-20 + RSI-14 + Support/Resistance ma'lumotlariga qarab "
-        "trend va fundamental moslik bo'yicha FAQAT BITTA eng kuchli aktivni tanla.\n"
-        "Qoidalar:\n"
-        "1. Oltin (XAU/USD) ishlatilmaydi. Faqat 5 ta aktiv ichidan eng aniq bittasini tanla.\n"
-        "2. Trend tasdig'i (EMA-20 va RSI-14) yangilik yo'nalishiga mos bo'lsin.\n"
-        "3. Agar aniq ustunlik bo'lmasa, faqat 'SIGNAL YOQ: Kuzatuv rejimi' deb yoz.\n"
-        "4. MT5 da dastlabki 15-30 daqiqa Stop Hunt tugab, narx soyadan (wick) qaytganidan keyin kirishni eslat.\n"
-        "5. Markdown belgilarini (###, **, ---) ishlatma.\n\n"
-        f"JORIY BOZOR MA'LUMOTLARI:\n{market_data_text}\n\n"
+        "ma'lumotlariga qarab FAQAT BITTA eng kuchli aktivni tanla.\n\n"
+        "QAT'IY HEDGE-FOND VA REAL NARX QOIDALARI:\n"
+        "1. Relative Strength (%) filtri: 24h o'zgarishi OPTIMAL_TREND (0.30% dan 1.35% gacha) bo'lgan va yangilik yo'nalishiga mos aktivni ustuvor tanla. "
+        "Agar aktiv WEAK_FLAT (<0.30%) yoki OVEREXTENDED (>1.35%) bo'lsa va kuchli makro-katalizator bo'lmasa, signal berma.\n"
+        "2. Narx realligi va kechikish (lag) himoyasi: Entry narxi ALBATTA 'Joriy narx' yoki 'M15 EMA-20' ga juda yaqin (maksimum 0.15% masofada) bo'lishi shart. "
+        "Joriy narxdan uzoqda qolib ketgan yoki allaqachon o'tib ketgan darajani Entry qilib berma!\n"
+        "3. Likvidlik zonasi (24h High/Low Sweep): Narx 24h High yoki 24h Low zonasini sinab, soxta impuls (Stop Hunt) dan keyin trend tomoniga qaytayotgan holatni izla.\n"
+        "4. Trend va yo'nalish zid kelmasin: Narx M15 EMA-20 ustida va 24h o'zgarish musbat (+) bo'lsa faqat Buy; EMA-20 ostida va 24h o'zgarish manfiy (-) bo'lsa faqat Sell.\n"
+        "5. Agar ushbu shartlarga to'liq javob beradigan aktiv topilmasa, faqat 'SIGNAL YOQ: Kuzatuv rejimi' deb yoz.\n"
+        "6. Markdown belgilarini (###, **, ---) umuman ishlatma.\n\n"
+        f"JORIY BOZOR MA'LUMOTLARI (M15):\n{market_data_text}\n\n"
         f"YANGILIK: {title}\n"
         f"TAVSIF: {description or 'Tavsif yoq'}\n\n"
         "Javobni faqat quyidagi ko'rinishda yoz:\n"
         "Oyna: [vaqt oynasi]\n"
-        "Aktiv: [5 ta aktivdan bittasi] (Joriy narx: [narx])\n"
+        "Aktiv: [5 ta aktivdan bittasi] (Joriy narx: [narx] | 24h: [foiz%])\n"
         "Yo'nalish: [Buy yoki Sell]\n"
-        "Entry: [kirish narxi yoki EMA-20/daraja atrofida]\n"
-        "SL: [himoya Stop Loss narxi]\n"
+        "Entry: [joriy narx yoki M15 EMA-20 atrofidagi real nuqta]\n"
+        "SL: [24h High/Low yoki soya ortidagi himoya Stop Loss]\n"
         "TP: [maqsad Take Profit narxi]\n"
-        "Trend va qoida: [EMA-20/RSI trend izohi + 15-30 daqiqa Stop Hunt/wick qaytish eslatmasi]\n\n"
+        "Hedge-Fond va Nozik qoida: [Relative Strength + 24h likvidlik zonasi izohi + MT5 da 15-30 daqiqa Stop Hunt / wick qaytishi va rang tasdig'i bilan kirish eslatmasi]\n\n"
         "Bu tahlil moliyaviy maslahat emas, faqat o'quv/tahliliy mo'ljal."
     )
 
@@ -394,9 +426,9 @@ def send_telegram_message(text: str) -> bool:
 def notify_startup():
     now_str = get_uz_now().strftime("%H:%M")
     send_telegram_message(
-        f"✅ Бот 24/7 режимида ишга тушди ({now_str} UZ)\n"
-        f"Инструментлар: Nasdaq, USD/JPY, GBP/USD, USD/CAD, WTI Oil (олтинсиз)\n"
-        f"Ойналар: 12:00–13:30 ва 17:30–19:30 UZ (ҳар ойнада 1 та сигнал)"
+        f"✅ Бот 24/7 (Hedge-Fund Filter) ишга тушди ({now_str} UZ)\n"
+        f"Инструментлар: Nasdaq, USD/JPY, GBP/USD, USD/CAD, WTI Oil\n"
+        f"Фильтрлар: Relative Strength (0.30%..1.35%), 24h High/Low ликвидлик ва M15 реал нарх"
     )
 
 
@@ -454,10 +486,10 @@ def main_loop():
                     )
                     if send_telegram_message(msg):
                         sent_in_current_window["sent"] = True
-                        log(f"Сигнал юборилди ({window_label}).")
+                        log(f"Hedge-Fund фильтрли сигнал юборилди ({window_label}).")
                         break
                 else:
-                    log("Мос келган янгиликда ҳозирча аниқ сигнал чиқмади.")
+                    log("Шартларга мос кучли сигнал чиқмади.")
         except Exception as e:
             log(f"Цикл хатоси: {e}")
 
