@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import time
 import threading
 import xml.etree.ElementTree as ET
@@ -49,15 +50,45 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 NEWS_API_KEY = os.environ.get("NEWS_API_KEY", "").strip()
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+MT5_PRICE_FEED_URL = os.environ.get("MT5_PRICE_FEED_URL", "").strip()
 
 CANDIDATE_MODELS = [
-    "gemini-3.8-flash",
-    "gemini-3.5-flash",
+    m.strip()
+    for m in os.environ.get("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.0-flash").split(",")
+    if m.strip()
 ]
-UZ_TZ = timezone(timedelta(hours=5))
-MAX_DAILY_GEMINI_CALLS = 18
 
-# Аниқ вақт оралиқлари (Ўзбекистон вақти билан, дақиқаларда)
+UZ_TZ = timezone(timedelta(hours=5))
+MAX_DAILY_GEMINI_CALLS = int(os.environ.get("MAX_DAILY_GEMINI_CALLS", "18"))
+MAX_PROCESSED_URLS = 1000
+MIN_CONFIDENCE = int(os.environ.get("MIN_CONFIDENCE", "70"))
+SIGNAL_TTL_MINUTES = max(5, int(os.environ.get("SIGNAL_TTL_MINUTES", "30")))
+
+DEFAULT_MT5_OFFSETS = {
+    "Nasdaq (US100)": -375.0,  # NQ=F -> US100Cash# rollover farqi (env орқали янгиланг)
+    "USD/JPY": 0.0,
+    "GBP/USD": 0.0,
+    "USD/CAD": 0.0,
+    "WTI Oil": 0.0,
+}
+
+
+def load_mt5_offsets() -> dict:
+    offsets = dict(DEFAULT_MT5_OFFSETS)
+    raw = os.environ.get("MT5_OFFSETS_JSON", "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    offsets[k] = float(v)
+        except Exception as e:
+            log(f"MT5_OFFSETS_JSON parse хатоси: {e}")
+    return offsets
+
+
+MT5_OFFSETS = load_mt5_offsets()
+
 WINDOWS_UZ = [
     (720, 810, "Лондон ойнаси (12:00–13:30 UZ)"),
     (1050, 1170, "Нью-Йорк / АҚШ макро ойнаси (17:30–19:30 UZ)"),
@@ -100,19 +131,38 @@ MACRO_OVERRIDE_KEYWORDS = (
     "gdp", "pmi", "tariff", "tariffs", "boe", "boc", "boj", "ecb", "opec"
 )
 
-# 5 та инструмент (олтинсиз)
 MARKET_SYMBOLS = {
-    "Nasdaq (US100)": (["NQ=F", "^NDX"], 2),
-    "USD/JPY": (["JPY=X"], 3),
-    "GBP/USD": (["GBPUSD=X"], 5),
-    "USD/CAD": (["CAD=X"], 5),
-    "WTI Oil": (["CL=F", "USO"], 2),
+    "Nasdaq (US100)": (["NQ=F", "^NDX"], 2, "US100Cash#"),
+    "USD/JPY": (["JPY=X"], 3, "USDJPY#"),
+    "GBP/USD": (["GBPUSD=X"], 5, "GBPUSD#"),
+    "USD/CAD": (["CAD=X"], 5, "USDCAD#"),
+    "WTI Oil": (["CL=F", "USO"], 2, "XTIUSD"),
 }
 
 client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
-processed_urls = set()
+processed_urls = []
+processed_urls_set = set()
 daily_state = {"date": None, "calls": 0}
 sent_in_current_window = {"window_key": None, "sent": False}
+
+ttl_lock = threading.Lock()
+active_signal_ttl = {
+    "signal_id": None,
+    "window_label": None,
+    "summary": None,
+    "expires_at": None,
+    "notified": True,
+}
+
+
+def mark_url_processed(url: str):
+    if url in processed_urls_set:
+        return
+    processed_urls.append(url)
+    processed_urls_set.add(url)
+    if len(processed_urls) > MAX_PROCESSED_URLS:
+        oldest = processed_urls.pop(0)
+        processed_urls_set.discard(oldest)
 
 
 def get_uz_now() -> datetime:
@@ -204,9 +254,21 @@ def compute_rsi(prices: list, period: int = 14) -> float:
     return 100.0 - (100.0 / (1.0 + rs))
 
 
-def fetch_technical_snapshot(symbol: str, decimals: int) -> dict:
+def fetch_external_mt5_prices() -> dict:
+    if not MT5_PRICE_FEED_URL:
+        return {}
+    try:
+        resp = requests.get(MT5_PRICE_FEED_URL, timeout=8)
+        resp.raise_for_status()
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        log(f"MT5_PRICE_FEED_URL хатоси: {e}")
+        return {}
+
+
+def fetch_technical_snapshot(symbol: str, decimals: int, mt5_symbol: str, label: str, external_mt5: dict) -> dict:
     headers = {"User-Agent": "Mozilla/5.0"}
-    # Реал вақтга яқинроқ маълумот учун 15 дақиқалик шамлар (5 кунлик)
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=15m&range=5d"
     resp = requests.get(url, headers=headers, timeout=12)
     resp.raise_for_status()
@@ -230,40 +292,51 @@ def fetch_technical_snapshot(symbol: str, decimals: int) -> dict:
     ema20 = round(compute_ema(closes[-50:], 20), decimals) if closes else current_price
     rsi14 = round(compute_rsi(closes[-40:], 14), 1) if closes else 50.0
 
-    # 24 соатлик (96 та M15 шам) ликвидлик зоналари
     recent_high_24h = round(max(highs[-96:]), decimals) if highs else current_price
     recent_low_24h = round(min(lows[-96:]), decimals) if lows else current_price
 
-    # 24 соатлик нисбий куч (Relative Strength %)
     ref_price_24h = closes[-96] if len(closes) >= 96 else (closes[0] if closes else current_price)
     pct_change_24h = round(((current_price - ref_price_24h) / ref_price_24h) * 100, 2) if ref_price_24h else 0.0
 
-    # Ликвидлик зонасига яқинлик ҳолати
     range_24h = max(recent_high_24h - recent_low_24h, 1e-9)
     pos_in_range = round(((current_price - recent_low_24h) / range_24h) * 100, 1)
 
     if pos_in_range >= 85:
-        liq_status = "24h High (Юқори ликвидлик зонасига яқин)"
+        liq_status = "24h High"
     elif pos_in_range <= 15:
-        liq_status = "24h Low (Пастки ликвидлик зонасига яқин)"
+        liq_status = "24h Low"
     else:
-        liq_status = f"Диапазон ичида ({pos_in_range}%)"
+        liq_status = f"Range ({pos_in_range}%)"
 
-    # Relative Strength баҳоси
     abs_pct = abs(pct_change_24h)
     if 0.30 <= abs_pct <= 1.35:
-        rs_status = "OPTIMAL_TREND (0.30%..1.35%)"
+        rs_status = "OPTIMAL_TREND"
     elif abs_pct < 0.30:
-        rs_status = "WEAK_FLAT (<0.30%)"
+        rs_status = "WEAK_FLAT"
     else:
-        rs_status = "OVEREXTENDED (>1.35%)"
+        rs_status = "OVEREXTENDED"
 
-    trend = "Bullish" if current_price > ema20 else "Bearish"
+    # MT5 таянч баҳоси: аввал ташқи feed, бўлмаса feed_price + offset
+    if mt5_symbol in external_mt5 and float(external_mt5[mt5_symbol]) > 0:
+        mt5_ref = round(float(external_mt5[mt5_symbol]), decimals)
+        mt5_source = "LIVE_MT5_FEED"
+    else:
+        offset = float(MT5_OFFSETS.get(label, 0.0))
+        mt5_ref = round(current_price + offset, decimals)
+        mt5_source = f"OFFSET({offset:+})"
+
+    mt5_ema20 = round(ema20 + (mt5_ref - current_price), decimals)
+    trend = "Bullish" if mt5_ref > mt5_ema20 else "Bearish"
 
     return {
         "symbol": symbol,
+        "mt5_symbol": mt5_symbol,
+        "decimals": decimals,
         "price": current_price,
+        "mt5_ref": mt5_ref,
+        "mt5_source": mt5_source,
         "ema20": ema20,
+        "mt5_ema20": mt5_ema20,
         "rsi14": rsi14,
         "trend": trend,
         "pct_24h": pct_change_24h,
@@ -274,28 +347,33 @@ def fetch_technical_snapshot(symbol: str, decimals: int) -> dict:
     }
 
 
-def fetch_all_market_data() -> str:
+def fetch_all_market_data():
+    external_mt5 = fetch_external_mt5_prices()
     blocks = []
-    for label, (candidates, decimals) in MARKET_SYMBOLS.items():
+    snapshots = {}
+
+    for label, (candidates, decimals, mt5_symbol) in MARKET_SYMBOLS.items():
         snap = None
         for sym in candidates:
             try:
-                snap = fetch_technical_snapshot(sym, decimals)
+                snap = fetch_technical_snapshot(sym, decimals, mt5_symbol, label, external_mt5)
                 break
             except Exception as e:
                 log(f"Техник маълумот хатоси ({label} / {sym}): {e}")
 
         if snap:
+            snapshots[label] = snap
             blocks.append(
-                f"- {label} [{snap['symbol']}]: Joriy narx={snap['price']} | "
-                f"24h o'zgarish={snap['pct_24h']:+.2f}% [{snap['rs_status']}] | "
-                f"M15 EMA-20={snap['ema20']} ({snap['trend']}) | RSI(14)={snap['rsi14']} | "
-                f"24h Low={snap['low_24h']} / 24h High={snap['high_24h']} [{snap['liq_status']}]"
+                f"- {label} [MT5: {snap['mt5_symbol']} | Src: {snap['symbol']} | {snap['mt5_source']}]: "
+                f"MT5_Ref={snap['mt5_ref']} (Feed={snap['price']}) | "
+                f"24h={snap['pct_24h']:+.2f}% [{snap['rs_status']}] | "
+                f"MT5_EMA20={snap['mt5_ema20']} ({snap['trend']}) | RSI={snap['rsi14']} | "
+                f"24h Low/High={snap['low_24h']}/{snap['high_24h']} [{snap['liq_status']}]"
             )
         else:
             blocks.append(f"- {label}: Noma'lum")
 
-    return "\n".join(blocks)
+    return "\n".join(blocks), snapshots
 
 
 # --- 4. Янгиликларни олиш ---
@@ -355,36 +433,131 @@ def fetch_combined_news():
     return fetch_all_rss_feeds() + fetch_newsapi_articles()
 
 
-# --- 5. Хедж-фонд + Ликвидлик + Реал нарх фильтри билан сигнал ---
+# --- 5. Валидация ва MT5 баҳосига мослаштириш ---
+def validate_and_align_signal(text: str, snapshots: dict):
+    upper = text.upper()
+    if "SIGNAL YOQ" in upper:
+        return None
+
+    asset_m = re.search(r"^Aktiv:\s*([^\n(|]+)", text, flags=re.MULTILINE | re.IGNORECASE)
+    bias_m = re.search(r"^Bias:\s*(BULLISH|BEARISH|MIXED)", text, flags=re.MULTILINE | re.IGNORECASE)
+    conf_m = re.search(r"^Confidence:\s*(\d{1,3})", text, flags=re.MULTILINE | re.IGNORECASE)
+    dir_m = re.search(r"^Yo'nalish:\s*(BUY|SELL)", text, flags=re.MULTILINE | re.IGNORECASE)
+    entry_m = re.search(r"^Entry:\s*([0-9.+-]+)", text, flags=re.MULTILINE | re.IGNORECASE)
+    sl_m = re.search(r"^SL:\s*([0-9.+-]+)", text, flags=re.MULTILINE | re.IGNORECASE)
+    tp_m = re.search(r"^TP:\s*([0-9.+-]+)", text, flags=re.MULTILINE | re.IGNORECASE)
+
+    if not (asset_m and bias_m and conf_m and dir_m and entry_m and sl_m and tp_m):
+        return None
+
+    asset = asset_m.group(1).strip()
+    if asset not in snapshots:
+        return None
+
+    bias = bias_m.group(1).upper()
+    conf = int(conf_m.group(1))
+    direction = dir_m.group(1).upper()
+
+    if bias == "MIXED" or conf < MIN_CONFIDENCE:
+        return None
+    if direction == "SELL" and bias != "BEARISH":
+        return None
+    if direction == "BUY" and bias != "BULLISH":
+        return None
+
+    snap = snapshots[asset]
+    ref = snap["mt5_ref"]
+    dec = snap["decimals"]
+
+    entry = float(entry_m.group(1))
+    sl = float(sl_m.group(1))
+    tp = float(tp_m.group(1))
+
+    # Агар модель Entry/SL/TP ни feed нархида берган бўлса, MT5_Ref га қайта боғлаймиз
+    max_drift = max(abs(ref) * 0.005, 10 ** (-dec) * 20)
+    if abs(entry - ref) > max_drift:
+        delta_from_feed = entry - snap["price"]
+        if abs(delta_from_feed) <= max_drift:
+            entry = ref + delta_from_feed
+            sl = ref + (sl - snap["price"])
+            tp = ref + (tp - snap["price"])
+        else:
+            # Ҳаддан ташқари узоқ фарқда Entry ни MT5_Ref га яқинлаштирамиз
+            risk_dist = abs(entry - sl) if abs(entry - sl) > 0 else (ref * 0.001)
+            reward_dist = abs(tp - entry) if abs(tp - entry) > 0 else (risk_dist * 1.5)
+            entry = ref
+            if direction == "SELL":
+                sl = ref + risk_dist
+                tp = ref - reward_dist
+            else:
+                sl = ref - risk_dist
+                tp = ref + reward_dist
+
+    # Йўналиш текшируви
+    if direction == "SELL" and not (sl > entry > tp):
+        risk_dist = max(abs(sl - entry), ref * 0.0008)
+        reward_dist = max(abs(tp - entry), risk_dist * 1.5)
+        sl = entry + risk_dist
+        tp = entry - reward_dist
+    elif direction == "BUY" and not (tp > entry > sl):
+        risk_dist = max(abs(entry - sl), ref * 0.0008)
+        reward_dist = max(abs(tp - entry), risk_dist * 1.5)
+        sl = entry - risk_dist
+        tp = entry + reward_dist
+
+    entry = round(entry, dec)
+    sl = round(sl, dec)
+    tp = round(tp, dec)
+
+    d_entry = round(entry - ref, dec)
+    d_sl = round(sl - ref, dec)
+    d_tp = round(tp - ref, dec)
+
+    aligned_text = re.sub(r"^Entry:.*$", f"Entry: {entry:.{dec}f} (MT5_Ref: {ref:.{dec}f} | Δ {d_entry:+.{dec}f})", text, flags=re.MULTILINE | re.IGNORECASE)
+    aligned_text = re.sub(r"^SL:.*$", f"SL: {sl:.{dec}f} (Δ {d_sl:+.{dec}f})", aligned_text, flags=re.MULTILINE | re.IGNORECASE)
+    aligned_text = re.sub(r"^TP:.*$", f"TP: {tp:.{dec}f} (Δ {d_tp:+.{dec}f})", aligned_text, flags=re.MULTILINE | re.IGNORECASE)
+    return aligned_text
+
+
+def extract_signal_summary(signal_text: str) -> str:
+    asset = ""
+    direction = ""
+    for line in signal_text.splitlines():
+        if line.lower().startswith("aktiv:"):
+            asset = line.split(":", 1)[1].strip()
+        elif "yo'nalish:" in line.lower():
+            direction = line.split(":", 1)[1].strip()
+    parts = [p for p in (asset, direction) if p]
+    return " | ".join(parts) if parts else "Сигнал"
+
+
 def analyze_single_best_signal(title: str, description: str, market_data_text: str, window_label: str) -> str:
     if not client:
         return ""
 
     prompt = (
         "Sen institutsional Hedge Fund uslubida ishlaydigan fundamental va texnik treyder-tahlilchisisisan.\n"
-        f"Hozirgi vaqt oynasi: {window_label}.\n"
+        f"Hozirgi vaqt oynasi: {window_label}. Signal TTL: {SIGNAL_TTL_MINUTES} daqiqa.\n"
         "Quyidagi makroiqtisodiy yangilik va 5 ta aktiv (Nasdaq (US100), USD/JPY, GBP/USD, USD/CAD, WTI Oil — OLTINSIZ) "
         "ma'lumotlariga qarab FAQAT BITTA eng kuchli aktivni tanla.\n\n"
-        "QAT'IY HEDGE-FOND VA REAL NARX QOIDALARI:\n"
-        "1. Relative Strength (%) filtri: 24h o'zgarishi OPTIMAL_TREND (0.30% dan 1.35% gacha) bo'lgan va yangilik yo'nalishiga mos aktivni ustuvor tanla. "
-        "Agar aktiv WEAK_FLAT (<0.30%) yoki OVEREXTENDED (>1.35%) bo'lsa va kuchli makro-katalizator bo'lmasa, signal berma.\n"
-        "2. Narx realligi va kechikish (lag) himoyasi: Entry narxi ALBATTA 'Joriy narx' yoki 'M15 EMA-20' ga juda yaqin (maksimum 0.15% masofada) bo'lishi shart. "
-        "Joriy narxdan uzoqda qolib ketgan yoki allaqachon o'tib ketgan darajani Entry qilib berma!\n"
-        "3. Likvidlik zonasi (24h High/Low Sweep): Narx 24h High yoki 24h Low zonasini sinab, soxta impuls (Stop Hunt) dan keyin trend tomoniga qaytayotgan holatni izla.\n"
-        "4. Trend va yo'nalish zid kelmasin: Narx M15 EMA-20 ustida va 24h o'zgarish musbat (+) bo'lsa faqat Buy; EMA-20 ostida va 24h o'zgarish manfiy (-) bo'lsa faqat Sell.\n"
-        "5. Agar ushbu shartlarga to'liq javob beradigan aktiv topilmasa, faqat 'SIGNAL YOQ: Kuzatuv rejimi' deb yoz.\n"
-        "6. Markdown belgilarini (###, **, ---) umuman ishlatma.\n\n"
-        f"JORIY BOZOR MA'LUMOTLARI (M15):\n{market_data_text}\n\n"
+        "QAT'IY HEDGE-FOND VA MT5 MOSLIK QOIDALARI:\n"
+        "1. Entry, SL va TP ALBATTA tanlangan aktivning MT5_Ref narxiga mos bo'lsin (katta rollover farqi bo'lmasin).\n"
+        "2. Relative Strength (%): OPTIMAL_TREND (0.30%..1.35%) ustuvor; WEAK_FLAT/OVEREXTENDED bo'lsa 'SIGNAL YOQ: Kuzatuv rejimi'.\n"
+        "3. Bias BULLISH -> faqat Buy; Bias BEARISH -> faqat Sell; MIXED yoki Confidence < 70 -> 'SIGNAL YOQ: Kuzatuv rejimi'.\n"
+        "4. Markdown belgilarini (###, **, ---) umuman ishlatma.\n\n"
+        f"JORIY BOZOR MA'LUMOTLARI (MT5 MOSLASHTIRILGAN):\n{market_data_text}\n\n"
         f"YANGILIK: {title}\n"
         f"TAVSIF: {description or 'Tavsif yoq'}\n\n"
         "Javobni faqat quyidagi ko'rinishda yoz:\n"
         "Oyna: [vaqt oynasi]\n"
-        "Aktiv: [5 ta aktivdan bittasi] (Joriy narx: [narx] | 24h: [foiz%])\n"
+        "Aktiv: [Nasdaq (US100) | USD/JPY | GBP/USD | USD/CAD | WTI Oil]\n"
+        "Bias: [BULLISH yoki BEARISH]\n"
+        "Confidence: [70..100]\n"
         "Yo'nalish: [Buy yoki Sell]\n"
-        "Entry: [joriy narx yoki M15 EMA-20 atrofidagi real nuqta]\n"
-        "SL: [24h High/Low yoki soya ortidagi himoya Stop Loss]\n"
-        "TP: [maqsad Take Profit narxi]\n"
-        "Hedge-Fond va Nozik qoida: [Relative Strength + 24h likvidlik zonasi izohi + MT5 da 15-30 daqiqa Stop Hunt / wick qaytishi va rang tasdig'i bilan kirish eslatmasi]\n\n"
+        "Entry: [MT5_Ref atrofidagi raqam]\n"
+        "SL: [himoya Stop Loss raqami]\n"
+        "TP: [maqsad Take Profit raqami]\n"
+        "Hedge-Fond va Nozik qoida: [RS + 24h likvidlik + MT5 spread/offset eslatmasi + 15-30m wick/close tasdiq + SL majburiy]\n\n"
         "Bu tahlil moliyaviy maslahat emas, faqat o'quv/tahliliy mo'ljal."
     )
 
@@ -423,18 +596,65 @@ def send_telegram_message(text: str) -> bool:
         return False
 
 
+def schedule_signal_ttl(signal_id: str, window_label: str, summary: str):
+    expires_at = get_uz_now() + timedelta(minutes=SIGNAL_TTL_MINUTES)
+    with ttl_lock:
+        active_signal_ttl["signal_id"] = signal_id
+        active_signal_ttl["window_label"] = window_label
+        active_signal_ttl["summary"] = summary
+        active_signal_ttl["expires_at"] = expires_at
+        active_signal_ttl["notified"] = False
+
+
+def ttl_expiry_watcher():
+    while True:
+        time.sleep(30)
+        now_uz = get_uz_now()
+        payload = None
+        with ttl_lock:
+            expires_at = active_signal_ttl["expires_at"]
+            if (
+                expires_at is not None
+                and not active_signal_ttl["notified"]
+                and now_uz >= expires_at
+            ):
+                active_signal_ttl["notified"] = True
+                payload = (
+                    active_signal_ttl["signal_id"],
+                    active_signal_ttl["window_label"],
+                    active_signal_ttl["summary"],
+                )
+
+        if payload:
+            signal_id, window_label, summary = payload
+            msg = (
+                f"⏱ TTL EXPIRED ({now_uz.strftime('%H:%M')} UZ)\n"
+                f"Ойна: {window_label}\n"
+                f"Сигнал: {summary} (ID: {signal_id})\n"
+                f"Амал қилиш муддати ({SIGNAL_TTL_MINUTES} дақиқа) тугади. "
+                f"Тасдиқланмаган лимит ордерларни текширинг ёки бекор қилинг."
+            )
+            if send_telegram_message(msg):
+                log(f"TTL EXPIRED хабари юборилди ({signal_id}).")
+            else:
+                with ttl_lock:
+                    if active_signal_ttl["signal_id"] == signal_id:
+                        active_signal_ttl["notified"] = False
+
+
 def notify_startup():
     now_str = get_uz_now().strftime("%H:%M")
     send_telegram_message(
-        f"✅ Бот 24/7 (Hedge-Fund Filter) ишга тушди ({now_str} UZ)\n"
+        f"✅ Бот 24/7 (Hedge-Fund Filter v2 + MT5 Align + TTL Watcher) ишга тушди ({now_str} UZ)\n"
         f"Инструментлар: Nasdaq, USD/JPY, GBP/USD, USD/CAD, WTI Oil\n"
-        f"Фильтрлар: Relative Strength (0.30%..1.35%), 24h High/Low ликвидлик ва M15 реал нарх"
+        f"Созламалар: Bias/Conf>={MIN_CONFIDENCE}%, TTL={SIGNAL_TTL_MINUTES}m, MT5_OFFSETS={MT5_OFFSETS}"
     )
 
 
 def main_loop():
     threading.Thread(target=run_http_server, daemon=True).start()
     threading.Thread(target=keep_alive_loop, daemon=True).start()
+    threading.Thread(target=ttl_expiry_watcher, daemon=True).start()
     notify_startup()
 
     while True:
@@ -464,32 +684,36 @@ def main_loop():
             articles = fetch_combined_news()
             for art in articles:
                 url = art.get("url")
-                if not url or url in processed_urls:
+                if not url or url in processed_urls_set:
                     continue
-                processed_urls.add(url)
+                mark_url_processed(url)
 
                 title = art.get("title", "")
                 desc = art.get("description", "")
                 if not is_market_relevant_article(title, desc):
                     continue
 
-                market_data = fetch_all_market_data()
-                signal_text = analyze_single_best_signal(title, desc, market_data, window_label)
+                market_data, snapshots = fetch_all_market_data()
+                raw_signal = analyze_single_best_signal(title, desc, market_data, window_label)
                 register_gemini_call(get_uz_now())
 
-                if signal_text and "SIGNAL YOQ" not in signal_text.upper():
+                aligned_signal = validate_and_align_signal(raw_signal, snapshots) if raw_signal else None
+                if aligned_signal:
+                    now_sig = get_uz_now()
+                    signal_id = f"{window_key}_{now_sig.strftime('%H%M')}"
                     msg = (
-                        f"🎯 Нозик Сигнал ({get_uz_now().strftime('%H:%M')} UZ)\n\n"
-                        f"{signal_text}\n\n"
+                        f"🎯 Нозик Сигнал ({now_sig.strftime('%H:%M')} UZ | TTL {SIGNAL_TTL_MINUTES}m)\n\n"
+                        f"{aligned_signal}\n\n"
                         f"📰 {title}\n"
                         f"🔗 {url}"
                     )
                     if send_telegram_message(msg):
                         sent_in_current_window["sent"] = True
-                        log(f"Hedge-Fund фильтрли сигнал юборилди ({window_label}).")
+                        schedule_signal_ttl(signal_id, window_label, extract_signal_summary(aligned_signal))
+                        log(f"Hedge-Fund фильтрли сигнал юборилди ({window_label}, TTL={SIGNAL_TTL_MINUTES}m).")
                         break
                 else:
-                    log("Шартларга мос кучли сигнал чиқмади.")
+                    log("Шартларга мос кучли сигнал чиқмади ёки MT5 валидациядан ўтмади.")
         except Exception as e:
             log(f"Цикл хатоси: {e}")
 
