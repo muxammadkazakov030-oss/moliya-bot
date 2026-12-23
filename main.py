@@ -54,7 +54,7 @@ MT5_PRICE_FEED_URL = os.environ.get("MT5_PRICE_FEED_URL", "").strip()
 
 CANDIDATE_MODELS = [
     m.strip()
-    for m in os.environ.get("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.0-flash").split(",")
+    for m in os.environ.get("GEMINI_MODELS", "gemini-3.8-flash,gemini-3.5-flash").split(",")
     if m.strip()
 ]
 
@@ -62,10 +62,10 @@ UZ_TZ = timezone(timedelta(hours=5))
 MAX_DAILY_GEMINI_CALLS = int(os.environ.get("MAX_DAILY_GEMINI_CALLS", "18"))
 MAX_PROCESSED_URLS = 1000
 MIN_CONFIDENCE = int(os.environ.get("MIN_CONFIDENCE", "70"))
-SIGNAL_TTL_MINUTES = max(5, int(os.environ.get("SIGNAL_TTL_MINUTES", "30")))
+SIGNAL_TTL_MINUTES = max(5, int(os.environ.get("SIGNAL_TTL_MINUTES", "20")))
 
 DEFAULT_MT5_OFFSETS = {
-    "Nasdaq (US100)": -375.0,  # NQ=F -> US100Cash# rollover farqi (env орқали янгиланг)
+    "Nasdaq (US100)": -433.0,
     "USD/JPY": 0.0,
     "GBP/USD": 0.0,
     "USD/CAD": 0.0,
@@ -316,7 +316,6 @@ def fetch_technical_snapshot(symbol: str, decimals: int, mt5_symbol: str, label:
     else:
         rs_status = "OVEREXTENDED"
 
-    # MT5 таянч баҳоси: аввал ташқи feed, бўлмаса feed_price + offset
     if mt5_symbol in external_mt5 and float(external_mt5[mt5_symbol]) > 0:
         mt5_ref = round(float(external_mt5[mt5_symbol]), decimals)
         mt5_source = "LIVE_MT5_FEED"
@@ -473,7 +472,6 @@ def validate_and_align_signal(text: str, snapshots: dict):
     sl = float(sl_m.group(1))
     tp = float(tp_m.group(1))
 
-    # Агар модель Entry/SL/TP ни feed нархида берган бўлса, MT5_Ref га қайта боғлаймиз
     max_drift = max(abs(ref) * 0.005, 10 ** (-dec) * 20)
     if abs(entry - ref) > max_drift:
         delta_from_feed = entry - snap["price"]
@@ -482,7 +480,6 @@ def validate_and_align_signal(text: str, snapshots: dict):
             sl = ref + (sl - snap["price"])
             tp = ref + (tp - snap["price"])
         else:
-            # Ҳаддан ташқари узоқ фарқда Entry ни MT5_Ref га яқинлаштирамиз
             risk_dist = abs(entry - sl) if abs(entry - sl) > 0 else (ref * 0.001)
             reward_dist = abs(tp - entry) if abs(tp - entry) > 0 else (risk_dist * 1.5)
             entry = ref
@@ -493,7 +490,6 @@ def validate_and_align_signal(text: str, snapshots: dict):
                 sl = ref - risk_dist
                 tp = ref + reward_dist
 
-    # Йўналиш текшируви
     if direction == "SELL" and not (sl > entry > tp):
         risk_dist = max(abs(sl - entry), ref * 0.0008)
         reward_dist = max(abs(tp - entry), risk_dist * 1.5)
@@ -513,9 +509,24 @@ def validate_and_align_signal(text: str, snapshots: dict):
     d_sl = round(sl - ref, dec)
     d_tp = round(tp - ref, dec)
 
-    aligned_text = re.sub(r"^Entry:.*$", f"Entry: {entry:.{dec}f} (MT5_Ref: {ref:.{dec}f} | Δ {d_entry:+.{dec}f})", text, flags=re.MULTILINE | re.IGNORECASE)
-    aligned_text = re.sub(r"^SL:.*$", f"SL: {sl:.{dec}f} (Δ {d_sl:+.{dec}f})", aligned_text, flags=re.MULTILINE | re.IGNORECASE)
-    aligned_text = re.sub(r"^TP:.*$", f"TP: {tp:.{dec}f} (Δ {d_tp:+.{dec}f})", aligned_text, flags=re.MULTILINE | re.IGNORECASE)
+    aligned_text = re.sub(
+        r"^Entry:.*$",
+        f"Entry: {entry:.{dec}f} (MT5_Ref: {ref:.{dec}f} | Δ {d_entry:+.{dec}f})",
+        text,
+        flags=re.MULTILINE | re.IGNORECASE,
+    )
+    aligned_text = re.sub(
+        r"^SL:.*$",
+        f"SL: {sl:.{dec}f} (Δ {d_sl:+.{dec}f})",
+        aligned_text,
+        flags=re.MULTILINE | re.IGNORECASE,
+    )
+    aligned_text = re.sub(
+        r"^TP:.*$",
+        f"TP: {tp:.{dec}f} (Δ {d_tp:+.{dec}f})",
+        aligned_text,
+        flags=re.MULTILINE | re.IGNORECASE,
+    )
     return aligned_text
 
 
